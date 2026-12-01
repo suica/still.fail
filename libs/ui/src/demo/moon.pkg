@@ -1,6 +1,6 @@
 import {
   "ui/host",
-  "ui/text",
+  "ui/controls",
   "ui/ui",
   "ui/view",
   "ui/wasmrt",
