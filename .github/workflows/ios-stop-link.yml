@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         version: [before, after]
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +28,7 @@ jobs:
           if [ "$VERSION" = before ]; then
             revision=41c0b23aecf7deed4a0954f2d44ad923d2f4dc15
           else
-            revision=ad06fc1a296049a34c0627067d06c668496592bc
+            revision=3db61de5226d412e767abd7e798dd9e2a12600b6
           fi
           for file in rich.mbt text.mbt; do
             curl -fsSL --retry 3 "https://raw.githubusercontent.com/suica/still.fail/$revision/libs/ui/src/ui/$file" -o "src/ui/$file"
@@ -41,7 +41,7 @@ jobs:
           path: ${{ runner.temp }}/MBUI.zip
   screenshot:
     needs: build
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 5
     steps:
       - name: Select an Xcode with an iPhone simulator
