@@ -8,7 +8,7 @@
 ///|
 /// Chat `item`'s 迁移到另一台 station chosen: its station's other stations picked among once the core has them
 /// (press_wait: while what it was pressed in stays as it was, its menu held meanwhile), beside where its menu opened
-/// (`from`), the one picked moved to. The agent sheet stays open until a station is chosen.
+/// (`from`), the one picked moved to. From agent details, the stations are the next page of the panel.
 pub fn open_chat_move(src : Source, item : ChatItem, from~ : @sf.Beside, close_sheet? : () -> Unit) -> Unit {
   let depth = @sf.panel_depth()
   let dismissed = fn() {
@@ -52,14 +52,38 @@ pub fn open_chat_move(src : Source, item : ChatItem, from~ : @sf.Beside, close_s
         disabled=text(Some(x), "why") != "",
       )
     })
-    @sf.pick(@sf.t("web-pages.stations.move.to"), all, "", fn(id) {
+    let choose = fn(id : String) {
       let name = match targets.iter().find_first(fn(x) { text(Some(x), "station") == id }) {
         Some(x) => text(Some(x), "name")
         None => id
       }
-      if close_sheet is Some(close) { close() }
       chat_move_to(src, item, id, name)
-    }, from~, search=false)
+    }
+    let title = @sf.t("web-pages.stations.move.to")
+    match close_sheet {
+      None => @sf.pick(title, all, "", choose, from~, search=false)
+      Some(close_details) => {
+        close_details()
+        @sf.panel_nodes(title, from=Unanchored, fn(col, close) {
+          for target in all {
+            @sf.choice_row_node(
+              col,
+              fn() { target.label },
+              fn() { false },
+              compact=true,
+              lead?=target.mark.map(fn(mark) { fn(b) { @sf.choice_mark_node(b, mark, @sf.row_icon) } }),
+              note=fn() { target.note },
+              trail=fn(b) { if target.value != "" { @sf.words_node(b, fn() { target.value }, fn() { @sf.meta }) |> ignore } },
+              disabled=fn() { target.disabled },
+              press=fn() {
+                close()
+                choose(target.key)
+              },
+            )
+          }
+        })
+      }
+    }
   }, let_go=fn() { @sfbase.let_go(src, scope) })
   |> ignore
 }

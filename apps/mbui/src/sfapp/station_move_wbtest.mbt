@@ -545,7 +545,7 @@ test "a chat's menu: 迁移到另一台 station to the workspace's owners and ad
 }
 
 ///|
-test "iOS agent details offer a station move for the open chat when its row allows it" {
+test "iOS agent details put a separate move button at the end of the station row when moving is allowed" {
   let chat : ChatRef = { station: "ws1/st1", session: "s-c1", title: "整理发布清单", station_name: "Willow" }
   for mode in ["home", "home-move"] {
     new_run()
@@ -569,18 +569,32 @@ test "iOS agent details offer a station move for the open chat when its row allo
     let station = t.get(Button, label="Station Willow")
     if mode == "home" {
       assert_true(t.all(Button, label=move_label).is_empty())
-      t.click(Button, label=station.label)
+      assert_false(move_said(t, "迁移"))
+      t.tap_text("Station")
       t.run_for(@ui.move_most_ms)
       assert_true(move_said(t, "机器详情"), msg=move_all_words(t))
     } else {
-      assert_true(t.get(Button, label=move_label).rect.1 >= station.rect.1 + station.rect.3)
-      t.click(Button, label=move_label)
+      assert_true(move_said(t, "迁移"), msg=move_all_words(t))
+      let (sx, sy, sw, sh) = station.rect
+      let (mx, my, mw, mh) = t.get(Button, label=move_label).rect
+      assert_true(sw >= 44.0 && sh >= 44.0 && mw >= 44.0 && mh >= 44.0, msg=t.semantics_dump())
+      assert_true(mx >= sx + sw && (my + mh / 2.0 - sy - sh / 2.0).abs() < 1.0, msg=t.semantics_dump())
+      t.tap_text("Station")
+      t.run_for(@ui.move_most_ms)
+      assert_true(move_said(t, "机器详情"), msg=move_all_words(t))
+      t.back()
+      t.run_for(@ui.move_most_ms)
+      t.tap_text("迁移")
       t.run_for(@ui.move_most_ms)
       assert_true(move_said(t, "Cedar"), msg=move_all_words(t))
-      t.key(@ui.key_escape)
+      assert_eq(sheet_tops(t).length(), 1)
+      assert_eq(@sf.panel_depth(), 2)
+      t.click(Button, label=@sf.t("common.back"))
       t.run_for(@ui.move_most_ms)
+      assert_eq(@sf.panel_depth(), 1)
       t.click(Button, label=move_label)
       t.run_for(@ui.move_most_ms)
+      move_press(t, "Birch")
       assert_eq(move_calls(calls, "move.start").length(), 0)
       move_press(t, "Cedar")
       assert_true(t.all(Dialog).is_empty(), msg=t.semantics_dump())
@@ -596,26 +610,36 @@ test "iOS agent details offer a station move for the open chat when its row allo
 }
 
 ///|
-test "iOS agent details dismiss a pending station picker when the sheet closes" {
-  new_run()
-  let sent : Array[String] = []
-  let src = round_trip_again(fixture("home-move"), 0.0, heard=fn(m) { if m.has_prefix("out ") { sent.push(m) } }, late=fn(name, _) {
-    if name == "stationMove" { row_late_ms } else { 0.0 }
-  })
-  open_fixture_over("chat-agent", src)
-  let t = @ui.Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=390.0, h=844.0, platform=1)
-  t.run_for(@ui.move_most_ms)
-  t.click(Button, label=@sf.t("web-pages.stations.move.menu"))
-  t.run_for(press_step_ms)
-  let (asked, _) = asked_and_gone(sent, "stationMove")
-  assert_eq(asked.length(), 1)
-  assert_false(move_said(t, "Cedar"))
-  t.key(@ui.key_escape)
-  t.run_for(row_late_ms + @ui.move_most_ms)
-  assert_false(move_said(t, "Cedar"))
-  assert_true(t.all(Dialog).is_empty(), msg=t.semantics_dump())
-  let (_, gone) = asked_and_gone(sent, "stationMove")
-  assert_true(gone.contains(asked[0]))
+test "iOS agent details open late station choices in the same sheet while it stays open" {
+  for dismiss in [true, false] {
+    new_run()
+    let sent : Array[String] = []
+    let src = round_trip_again(fixture("home-move"), 0.0, heard=fn(m) { if m.has_prefix("out ") { sent.push(m) } }, late=fn(name, _) {
+      if name == "stationMove" { row_late_ms } else { 0.0 }
+    })
+    open_fixture_over("chat-agent", src)
+    let t = @ui.Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=390.0, h=844.0, platform=1)
+    t.run_for(@ui.move_most_ms)
+    t.tap_text("迁移")
+    t.run_for(press_step_ms)
+    let (asked, _) = asked_and_gone(sent, "stationMove")
+    assert_eq(asked.length(), 1)
+    assert_false(move_said(t, "Cedar"))
+    if dismiss { t.back() }
+    t.run_for(row_late_ms + @ui.move_most_ms)
+    assert_eq(move_said(t, "Cedar"), !dismiss, msg=move_all_words(t))
+    if dismiss {
+      assert_true(t.all(Dialog).is_empty(), msg=t.semantics_dump())
+    } else {
+      assert_eq(sheet_tops(t).length(), 1)
+      assert_eq(@sf.panel_depth(), 2)
+      t.click(Button, label=@sf.t("common.back"))
+      t.run_for(@ui.move_most_ms)
+      assert_true(move_said(t, "迁移"), msg=move_all_words(t))
+    }
+    let (_, gone) = asked_and_gone(sent, "stationMove")
+    assert_true(gone.contains(asked[0]))
+  }
 }
 
 ///|

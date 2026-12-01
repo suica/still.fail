@@ -601,10 +601,9 @@ fn info_more_row_node(
   icon : String,
   words : () -> String,
   end : () -> String,
-  look? : @ui.Style = info_flat_row,
   press : () -> Unit,
 ) -> @view.View {
-  @sf.quiet_row_node(k, words, look~, press~, fn(row) {
+  @sf.quiet_row_node(k, words, look=info_flat_row, press~, fn(row) {
     // (one line on the row's middle; more, the icon and the chevron on the first of them)
     row.box(fn(line) {
       @sf.style_node(line, fn() { info_more_line }, in_row=true)
@@ -957,45 +956,46 @@ fn agent_node(v : @view.View, src : Source, r : ChatRef, key : String, close : (
     @sf.quiet_card_node(
       col,
       fn(list) {
+        let chat_row = fn() { @sfbase.chat_whole_held(src, r).value }
+        let may_move = fn() { flag(chat_row(), "mayMove") }
         list.pick(fn() { station().map(fn(st) { (st.address, st.name, st.emoji, st.icon) }) }, fn(p, said) {
           guard said is Some((address, name, emoji, icon)) else { return }
-          let st : Station = { address, name, emoji, icon, via: "" }
+          p.row(Is(true)) |> ignore
           @sf.quiet_row_node(
             p,
-            fn() { tr("android-chat.agent.station") + " " + st.name },
+            fn() { tr("android-chat.agent.station") + " " + name },
             fn(row) {
               @sf.row_label_node(row, tr("android-chat.agent.station"), label_w)
               row.box(fn(w) {
                 @sf.style_node(w, fn() { agent_station_line }, in_row=true)
-                @sfbase.station_mark_at_node(w, fn() { st.address }, fn() { st.emoji }, fn() { st.icon }, Row)
-                @sf.words_node(w, fn() { st.name }, fn() { agent_row_value }) |> ignore
+                @sfbase.station_mark_at_node(w, fn() { address }, fn() { emoji }, fn() { icon }, Row)
+                @sf.words_node(w, fn() { name }, fn() { agent_row_value }) |> ignore
+                w.show(at_once=true, may_move, fn(c) { @sf.row_chevron_node(c) })
               })
               |> ignore
-              @sf.row_chevron_node(row)
+              row.show(at_once=true, fn() { !may_move() }, fn(c) { @sf.row_chevron_node(c) })
             },
             press=fn() {
-              // the station's card in place of this one
               close()
               @settings.open_station_peek(r.station, from=Unanchored, offline_note~)
             },
           )
           |> ignore
-        })
-        let chat_row = fn() { @sfbase.chat_whole_held(src, r).value }
-        list.show(fn() { flag(chat_row(), "mayMove") }, fn(p) {
-          info_more_row_node(
-            p,
-            "move",
-            fn() { tr("web-pages.stations.move.menu") },
-            fn() { "" },
-            look=@sf.quiet_row_middle,
-            fn() {
-              let row = @signals.untracked(chat_row)
-              guard row is Some(item) && flag(row, "mayMove") else { return }
-              @sfpages.open_chat_move(src, @sfbase.chat_item(item), from=Node(p), close_sheet=close)
-            },
-          )
-          |> ignore
+          p.show(at_once=true, may_move, fn(action) {
+            @sf.text_action_node(
+              action,
+              fn() { tr("web-pages.stations.move.move") },
+              fn() {
+                let row = @signals.untracked(chat_row)
+                guard row is Some(item) && flag(row, "mayMove") else { return }
+                @sfpages.open_chat_move(src, @sfbase.chat_item(item), from=Node(action), close_sheet=close)
+              },
+              label=fn() { tr("web-pages.stations.move.menu") },
+              style=fn() { @sf.quiet_row_label },
+              box=fn() { agent_station_move_action },
+            )
+            |> ignore
+          })
         })
         // the screens, browser and workspace terminal of that station a tap away (chat_screens.mbt)
         list.show(has_remote, fn(p) {
@@ -1202,6 +1202,10 @@ fn agent_row_node(
 /// A station's mark (a row's: station_mark_at_node) and name in its row: 6 apart on their middle.
 // kept across runs: a value (no field of it changes)
 let agent_station_line : @ui.Style = @ui.css("row w=Full gap=S1_5 align=ACenter")
+
+///|
+// kept across runs: a value (no field of it changes)
+let agent_station_move_action : @ui.Style = @ui.css("min_h=S11 min_w=S11 pl=S2 pr=S4 align=AEnd justify=JCenter")
 
 ///|
 /// Under its notes, over its figures.
