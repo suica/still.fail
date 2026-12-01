@@ -4,10 +4,9 @@ on:
     branches: [evidence/ios-stop-link-9711]
 permissions:
   contents: read
-  actions: read
 jobs:
   screenshot:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -16,7 +15,7 @@ jobs:
           python3 - <<'PYMAC'
           import glob, json, os, re, subprocess
           default = subprocess.check_output(['xcode-select', '-p'], text=True).strip()
-          paths = list(dict.fromkeys([default] + sorted(glob.glob('/Applications/Xcode*.app/Contents/Developer'), reverse=True)))
+          paths = list(dict.fromkeys(['/Applications/Xcode_27.2.app/Contents/Developer', default] + sorted(glob.glob('/Applications/Xcode*.app/Contents/Developer'), reverse=True)))
           for path in paths:
               env = dict(os.environ, DEVELOPER_DIR=path)
               query = subprocess.run(['xcrun', 'simctl', 'list', 'runtimes', '-j'], env=env, capture_output=True, text=True)
@@ -26,7 +25,10 @@ jobs:
                          for t in r.get('supportedDeviceTypes', []) if t['name'].startswith('iPhone')]
               if not choices: continue
               version, _, runtime, kind, name = max(choices)
-              device = subprocess.check_output(['xcrun', 'simctl', 'create', 'spacing', kind, runtime], env=env, text=True).strip()
+              listed = subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], env=env)
+              device = next((d['udid'] for d in json.loads(listed)['devices'].get(runtime, []) if d['name'] == name), None)
+              if not device:
+                  device = subprocess.check_output(['xcrun', 'simctl', 'create', 'spacing', kind, runtime], env=env, text=True).strip()
               subprocess.run(['xcrun', 'simctl', 'boot', device], env=env, check=True)
               print('Booting',name,runtime,'with',path,flush=True)
               with open(os.environ['GITHUB_ENV'], 'a') as out:
@@ -34,15 +36,9 @@ jobs:
               break
           else: raise SystemExit('No installed Xcode has an available iPhone simulator runtime')
           PYMAC
-      - uses: actions/download-artifact@v4
-        with:
-          name: app-after
-          path: apps/app-after
-          run-id: 46707347469
-          github-token: ${{ github.token }}
       - name: Install MoonBit
         run: curl -fsSL --retry 3 https://cli.moonbitlang.com/install/unix.sh | bash
-      - name: Build the base paragraph on the same Mac
+      - name: Build both revisions with the same Xcode and MoonBit compiler
         working-directory: libs/ui
         env:
           MBC_LIGHT_TESTS: demo/demo
@@ -50,12 +46,20 @@ jobs:
           set -eu
           export MOON_HOME="$HOME/.moon"
           export PATH="$MOON_HOME/bin:$PATH"
-          for file in rich.mbt text.mbt; do
-            curl -fsSL --retry 3 "https://raw.githubusercontent.com/suica/still.fail/41c0b23aecf7deed4a0954f2d44ad923d2f4dc15/libs/ui/src/ui/$file" -o "src/ui/$file"
+          for version in before after; do
+            if [ "$version" = before ]; then
+              revision=41c0b23aecf7deed4a0954f2d44ad923d2f4dc15
+            else
+              revision=3db61de5226d412e767abd7e798dd9e2a12600b6
+            fi
+            for file in rich.mbt text.mbt; do
+              curl -fsSL --retry 3 "https://raw.githubusercontent.com/suica/still.fail/$revision/libs/ui/src/ui/$file" -o "src/ui/$file"
+            done
+            bash scripts/ios.sh build
+            dest="$RUNNER_TEMP/app-$version"
+            mkdir -p "$dest"
+            ditto out/ios/MBUI.app "$dest/MBUI.app"
           done
-          bash scripts/ios.sh build
-          mkdir -p "$GITHUB_WORKSPACE/apps/app-before"
-          ditto -ck --keepParent out/ios/MBUI.app "$GITHUB_WORKSPACE/apps/app-before/MBUI.zip"
       - name: Capture both builds on the same iPhone
         run: |
           set -eu
@@ -66,8 +70,7 @@ jobs:
           xcrun simctl status_bar "$SIM_ID" override --time 9:41
           mkdir -p evidence
           for version in before after; do
-            dest="apps/app-$version"
-            ditto -xk "$dest/MBUI.zip" "$dest"
+            dest="$RUNNER_TEMP/app-$version"
             xcrun simctl install "$SIM_ID" "$dest/MBUI.app"
             SIMCTL_CHILD_MBUI_BENCH=-1 xcrun simctl launch --terminate-running-process "$SIM_ID" dev.mbui.demo -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
             sleep 3
