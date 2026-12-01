@@ -4,76 +4,58 @@ on:
     branches: [evidence/ios-stop-link-9711]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        version: [before, after]
+  screenshot:
     runs-on: macos-26
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: Boot an iPhone while the base app builds
+        run: |
+          python3 - <<'PYMAC'
+          import glob, json, os, re, subprocess
+          default = subprocess.check_output(['xcode-select', '-p'], text=True).strip()
+          paths = list(dict.fromkeys([default] + sorted(glob.glob('/Applications/Xcode*.app/Contents/Developer'), reverse=True)))
+          for path in paths:
+              env = dict(os.environ, DEVELOPER_DIR=path)
+              query = subprocess.run(['xcrun', 'simctl', 'list', 'runtimes', '-j'], env=env, capture_output=True, text=True)
+              if query.returncode: continue
+              choices = [(tuple(map(int, re.findall(r'\d+', r['version']))), 'Pro' in t['name'], r['identifier'], t['identifier'], t['name'])
+                         for r in json.loads(query.stdout)['runtimes'] if r.get('isAvailable') and r['name'].startswith('iOS')
+                         for t in r.get('supportedDeviceTypes', []) if t['name'].startswith('iPhone')]
+              if not choices: continue
+              version, _, runtime, kind, name = max(choices)
+              device = subprocess.check_output(['xcrun', 'simctl', 'create', 'spacing', kind, runtime], env=env, text=True).strip()
+              subprocess.run(['xcrun', 'simctl', 'boot', device], env=env, check=True)
+              print('Booting',name,runtime,'with',path,flush=True)
+              with open(os.environ['GITHUB_ENV'], 'a') as out:
+                  print('DEVELOPER_DIR='+path, 'SIM_ID='+device, sep='\n', file=out)
+              break
+          else: raise SystemExit('No installed Xcode has an available iPhone simulator runtime')
+          PYMAC
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-after
+          path: apps/app-after
+          run-id: 46707347469
+          github-token: ${{ github.token }}
       - name: Install MoonBit
         run: curl -fsSL --retry 3 https://cli.moonbitlang.com/install/unix.sh | bash
-      - name: Build the native Markdown paragraph
+      - name: Build the base paragraph on the same Mac
         working-directory: libs/ui
         env:
-          VERSION: ${{ matrix.version }}
           MBC_LIGHT_TESTS: demo/demo
         run: |
           set -eu
           export MOON_HOME="$HOME/.moon"
           export PATH="$MOON_HOME/bin:$PATH"
-          if [ "$VERSION" = before ]; then
-            revision=41c0b23aecf7deed4a0954f2d44ad923d2f4dc15
-          else
-            revision=3db61de5226d412e767abd7e798dd9e2a12600b6
-          fi
           for file in rich.mbt text.mbt; do
-            curl -fsSL --retry 3 "https://raw.githubusercontent.com/suica/still.fail/$revision/libs/ui/src/ui/$file" -o "src/ui/$file"
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/suica/still.fail/41c0b23aecf7deed4a0954f2d44ad923d2f4dc15/libs/ui/src/ui/$file" -o "src/ui/$file"
           done
           bash scripts/ios.sh build
-          ditto -ck --keepParent out/ios/MBUI.app "$RUNNER_TEMP/MBUI.zip"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: app-${{ matrix.version }}
-          path: ${{ runner.temp }}/MBUI.zip
-  screenshot:
-    needs: build
-    runs-on: macos-26
-    timeout-minutes: 5
-    steps:
-      - name: Select an Xcode with an iPhone simulator
-        run: |
-          python3 - <<'PYMAC'
-          import glob, json, os, re, subprocess
-          options = []
-          for path in glob.glob('/Applications/Xcode*.app/Contents/Developer'):
-              env = dict(os.environ, DEVELOPER_DIR=path)
-              probe = subprocess.run(['xcrun', 'simctl', 'list', 'runtimes', '-j'], env=env, stdout=subprocess.PIPE)
-              if probe.returncode: continue
-              for runtime in json.loads(probe.stdout)['runtimes']:
-                  if runtime.get('isAvailable') and runtime['name'].startswith('iOS'):
-                      version = tuple(map(int, re.findall(r'\d+', runtime['version'])))
-                      xcode = tuple(map(int, re.findall(r'\d+', path)))
-                      options.append((version, xcode, path))
-          version, xcode, path = max(options)
-          print('Xcode', path, 'iOS', version)
-          with open(os.environ['GITHUB_ENV'], 'a') as f: print('DEVELOPER_DIR=' + path, file=f)
-          PYMAC
-      - name: Boot the iPhone
-        run: |
-          set -eu
-          xcrun simctl list runtimes
-          read -r runtime type <<< "$(xcrun simctl list runtimes -j | python3 -c 'import json, sys; choices=[(tuple(map(int,r["version"].split("."))), r["identifier"], t["identifier"]) for r in json.load(sys.stdin)["runtimes"] if r.get("isAvailable") and r["name"].startswith("iOS") for t in r["supportedDeviceTypes"] if t["name"].startswith("iPhone")]; print(*max(choices)[1:])')"
-          id=$(xcrun simctl create spacing "$type" "$runtime")
-          echo "SIM_ID=$id" >> "$GITHUB_ENV"
-          xcrun simctl boot "$id"
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: app-*
-          path: apps
+          mkdir -p "$GITHUB_WORKSPACE/apps/app-before"
+          ditto -ck --keepParent out/ios/MBUI.app "$GITHUB_WORKSPACE/apps/app-before/MBUI.zip"
       - name: Capture both builds on the same iPhone
         run: |
           set -eu
@@ -88,7 +70,7 @@ jobs:
             ditto -xk "$dest/MBUI.zip" "$dest"
             xcrun simctl install "$SIM_ID" "$dest/MBUI.app"
             SIMCTL_CHILD_MBUI_BENCH=-1 xcrun simctl launch --terminate-running-process "$SIM_ID" dev.mbui.demo -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
-            sleep 4
+            sleep 3
             xcrun simctl io "$SIM_ID" screenshot "evidence/ios-$version.png"
             xcrun simctl terminate "$SIM_ID" dev.mbui.demo
           done
