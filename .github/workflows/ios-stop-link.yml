@@ -1,0 +1,42 @@
+name: iOS link spacing evidence
+on:
+  push:
+    branches: [evidence/ios-stop-link-9711]
+permissions:
+  contents: read
+jobs:
+  screenshot:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MoonBit
+        run: curl -fsSL --retry 3 https://cli.moonbitlang.com/install/unix.sh | bash
+      - name: Compare the same paragraph on an iPhone simulator
+        working-directory: libs/ui
+        env:
+          LANG: en_US.UTF-8
+        run: |
+          set -eu
+          export MOON_HOME="$HOME/.moon"
+          export PATH="$MOON_HOME/bin:$PATH"
+          mkdir -p "$RUNNER_TEMP/evidence"
+          cp src/ui/rich.mbt "$RUNNER_TEMP/rich-after"
+          for version in before after; do
+            if [ "$version" = before ]; then
+              curl -fsSL https://raw.githubusercontent.com/AFK-surf/monoid/41c0b23aecf/libs/ui/src/ui/rich.mbt -o src/ui/rich.mbt
+            else
+              cp "$RUNNER_TEMP/rich-after" src/ui/rich.mbt
+            fi
+            bash scripts/ios.sh build
+            BENCH=-1 bash scripts/ios.sh run
+            id=$(xcrun simctl list devices booted -j | python3 -c 'import json,sys;print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"]=="ios-mbui-sf"))')
+            xcrun simctl ui "$id" appearance dark
+            sleep 4
+            bash scripts/ios.sh shot "$version"
+            cp "out/ios/shots/$version.png" "$RUNNER_TEMP/evidence/ios-$version.png"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-comparison
+          path: ${{ runner.temp }}/evidence/*.png
