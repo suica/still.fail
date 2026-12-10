@@ -1,0 +1,31 @@
+import "sf"
+import "ui"
+
+// Comma shell & flat hairline cards (PR 2): stepped rail -> sidebar -> canvas/raised hierarchy and 1px rail seam in
+// Comma look, with zero drop shadow on large static cards and zero changes to default still.fail look.
+
+///|
+fn cs_must(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic("comma_shell_wbtest: " + what)
+  }
+}
+
+///|
+test "comma shell: light and dark palettes step rail -> sidebar -> canvas/raised cleanly" {
+  sf::set_comma_look(true)
+  let light = sf::palette_of(false)
+  let dark = sf::palette_of(true)
+  cs_must(light.list != light.sidebar && light.sidebar != light.canvas, "light steps rail -> sidebar -> canvas")
+  cs_must(dark.list != dark.sidebar && dark.sidebar != dark.canvas && dark.canvas != dark.raised, "dark steps rail -> sidebar -> canvas -> raised")
+  sf::set_comma_look(false)
+}
+
+///|
+test "comma shell: wide settings and rail render cleanly with commaLook enabled" {
+  let (t, src) = exp_at("settings-appearance", 1280.0, 800.0)
+  exp_set(t, src, ["commaLook"], true)
+  t.run_for(ui::move_most_ms)
+  cs_must(sf::comma_look_now(), "commaLook active")
+  sf::set_comma_look(false)
+}
