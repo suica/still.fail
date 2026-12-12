@@ -763,12 +763,20 @@ fn spend_profile_commit(
   }
   let failed_acc = resolve_account_key_by_id(w, db, cfg, owner.data, failed_profile, runtime)
   if is_api && station_drivers::is_credit_failure(error_msg) {
-    match owner.failover.record_credit_strike(failed_profile, now_ms, account_key=failed_acc) {
+    match owner.failover.record_credit_strike(failed_profile, now_ms, account_key=failed_acc, db=Some(db)) {
       Some(secs) => return (CreditGraceRetry(secs), None)
       None => ()
     }
   } else {
-    owner.failover.mark_spent(failed_acc, is_api, now_ms)
+    let failed_quota = match db.first("SELECT quota_json FROM profile_status WHERE profile=?1", [base_codec::json_str(failed_profile)]) {
+      Ok(Some(qrow)) => station_drivers::parse_stored_profile_quota(text_column(qrow, "quota_json"))
+      _ => None
+    }
+    let has_ok_quota = match failed_quota {
+      Some(q) => q.state == "ok"
+      None => false
+    }
+    owner.failover.mark_spent_for_limit(db, failed_acc, is_api, has_ok_quota, error_msg, now_ms)
   }
   if !(sql_db::row_val(row, "profile_pinned") is Num(n, _) && n == 0.0) { return (Exhausted, None) }
   let listed = parse_session_profiles(row)

@@ -36,8 +36,14 @@ struct FailoverState {
   credit_strikes : Map[String, CreditStrike]
   // account_key (or profile_id fallback) -> spent_at_ms (cleared by cooldown expiry, quota headroom, or explicit reset_allowance)
   spent_at : Map[String, Int64]
+  // account_key (or profile_id fallback) -> cooldown expiry ms for active `spent_at` entries
+  spent_until : Map[String, Int64]
+  // account_key (or profile_id fallback) -> (consecutive_strikes, last_until_ms) kept until strike decay for backoff
+  spent_strikes : Map[String, (Int, Int64)]
   // account_key (or profile_id fallback) -> whether spent_at belongs to an API key (uses 15m fixed cooldown)
   spent_api : Map[String, Bool]
+  // Store handle for persisting/clearing `profile_spent` rows across restarts and handovers
+  mut spent_db : Option[sql_db::Db]
   // account_key (or profile_id fallback) -> its circuit
   breaker : CircuitBreaker
   // When an open circuit next lets a turn through by itself, as last asked (`circuits_turned`; 0: none is open)
@@ -97,7 +103,10 @@ fn FailoverState::new() -> FailoverState {
   FailoverState::{
     credit_strikes: Map::new(),
     spent_at: Map::new(),
+    spent_until: Map::new(),
+    spent_strikes: Map::new(),
     spent_api: Map::new(),
+    spent_db: None,
     breaker: CircuitBreaker::new(),
     circuits_at: 0L,
     model_unsupported: Map::new(),
@@ -126,23 +135,169 @@ fn FailoverState::new() -> FailoverState {
   }
 }
 
-fn FailoverState::note_turn_succeeded(self : FailoverState, profile_id : String, key~ : String = "") -> Unit {
+fn FailoverState::spent_cooldown_of(self : FailoverState, key : String, is_api : Bool) -> Int64 {
+  match (self.spent_at.get(key), self.spent_until.get(key)) {
+    (Some(at), Some(until)) if until > at => until - at
+    _ => if is_api { CREDIT_COOLDOWN_MS } else { SUB_SPENT_COOLDOWN_MS }
+  }
+}
+
+fn FailoverState::persist_spent_row(self : FailoverState, account : String, spent_at : Int64, until_at : Int64, strikes : Int, is_api : Bool, db_opt~ : Option[sql_db::Db] = None) -> Unit {
+  let db = match db_opt {
+    Some(d) => { self.spent_db = Some(d); Some(d) }
+    None => self.spent_db
+  }
+  match db {
+    Some(d) => {
+      let _ = d.run(
+        "INSERT OR REPLACE INTO profile_spent (account, scope, spent_at, until_at, strikes, is_api) VALUES (?1, '', ?2, ?3, ?4, ?5)",
+        [
+          base_codec::json_str(account),
+          sql_db::int64_to_json(spent_at),
+          sql_db::int64_to_json(until_at),
+          base_codec::json_int(if strikes < 1 { 1 } else { strikes }),
+          base_codec::json_int(if is_api { 1 } else { 0 }),
+        ],
+      )
+    }
+    None => ()
+  }
+}
+
+fn FailoverState::delete_spent_row(self : FailoverState, account : String, db_opt~ : Option[sql_db::Db] = None) -> Unit {
+  let db = match db_opt { Some(d) => Some(d); None => self.spent_db }
+  match db {
+    Some(d) => {
+      let _ = d.run("DELETE FROM profile_spent WHERE account = ?1", [base_codec::json_str(account)])
+    }
+    None => ()
+  }
+}
+
+fn FailoverState::load_spent(self : FailoverState, db : sql_db::Db, now_ms : Int64) -> Unit {
+  self.spent_db = Some(db)
+  let rows = match db.all("SELECT account, spent_at, until_at, strikes, is_api FROM profile_spent WHERE scope = ''", []) {
+    Ok(rs) => rs
+    Err(_) => return
+  }
+  for r in rows {
+    let account = text_column(r, "account")
+    if account == "" { continue }
+    let spent_at = int_column(r, "spent_at")
+    let until_at = int_column(r, "until_at")
+    let raw_strikes = int_column(r, "strikes").to_int()
+    let strikes = if raw_strikes < 1 { 1 } else { raw_strikes }
+    let is_api = int_column(r, "is_api") == 1L
+    if now_ms - until_at > station_drivers::SPENT_STRIKE_DECAY_MS {
+      let _ = db.run("DELETE FROM profile_spent WHERE account = ?1 AND scope = ''", [base_codec::json_str(account)])
+      continue
+    }
+    if !is_api {
+      self.spent_strikes.set(account, (strikes, until_at))
+    }
+    if now_ms <= until_at {
+      self.spent_at.set(account, spent_at)
+      self.spent_until.set(account, until_at)
+      self.spent_api.set(account, is_api)
+      let dur = if until_at > spent_at { until_at - spent_at } else { if is_api { CREDIT_COOLDOWN_MS } else { SUB_SPENT_COOLDOWN_MS } }
+      self.breaker.trip(account, spent_at, least=dur + 1L)
+    }
+  }
+}
+
+fn FailoverState::note_turn_succeeded(self : FailoverState, profile_id : String, key~ : String = "", account_key~ : String = "", now_ms~ : Int64 = 0L, turn_started_at~ : Int64 = 0L) -> Unit {
   let _ = self.credit_strikes.remove(profile_id)
   if key != "" { let _ = self.refill_failures.remove(key) }
+  if now_ms <= 0L { return }
+  for k in circuit_keys(profile_id, account_key) {
+    let active_clear = match self.spent_at.get(k) {
+      Some(at) => {
+        let is_api = self.spent_api.get(k).unwrap_or(false)
+        let until = self.spent_until.get(k).unwrap_or(at + self.spent_cooldown_of(k, is_api))
+        now_ms > until || (turn_started_at > 0L && turn_started_at > at)
+      }
+      None => true
+    }
+    if active_clear {
+      let had = self.spent_at.contains(k) || self.spent_strikes.contains(k) || self.spent_until.contains(k)
+      let _ = self.spent_at.remove(k)
+      let _ = self.spent_until.remove(k)
+      let _ = self.spent_api.remove(k)
+      let _ = self.spent_strikes.remove(k)
+      if had {
+        self.breaker.close(k)
+        self.delete_spent_row(k)
+      }
+    }
+  }
 }
 
 fn FailoverState::mark_spent(self : FailoverState, account_key : String, is_api : Bool, now_ms : Int64) -> Unit {
+  let dur = if is_api { CREDIT_COOLDOWN_MS } else { SUB_SPENT_COOLDOWN_MS }
   self.spent_at.set(account_key, now_ms)
+  self.spent_until.set(account_key, now_ms + dur)
   self.spent_api.set(account_key, is_api)
-  self.breaker.trip(account_key, now_ms, least=SUB_SPENT_COOLDOWN_MS + 1L)
+  self.breaker.trip(account_key, now_ms, least=dur + 1L)
 }
 
-fn FailoverState::reset_allowance(self : FailoverState, _db : sql_db::Db, profile_id : String, account_key~ : String = "") -> Unit {
+fn FailoverState::mark_spent_for_limit(
+  self : FailoverState,
+  db : sql_db::Db,
+  account_key : String,
+  is_api : Bool,
+  has_ok_quota : Bool,
+  message : String,
+  now_ms : Int64,
+) -> Unit {
+  self.spent_db = Some(db)
+  if is_api {
+    let until_at = now_ms + CREDIT_COOLDOWN_MS
+    self.spent_at.set(account_key, now_ms)
+    self.spent_until.set(account_key, until_at)
+    self.spent_api.set(account_key, true)
+    self.breaker.trip(account_key, now_ms, least=CREDIT_COOLDOWN_MS + 1L)
+    self.persist_spent_row(account_key, now_ms, until_at, 1, true, db_opt=Some(db))
+    return
+  }
+  let mut strikes = 1
+  let mut prev_active_until = 0L
+  if !has_ok_quota {
+    match self.spent_strikes.get(account_key) {
+      Some((prev_strikes, prev_until)) => {
+        if now_ms <= prev_until {
+          strikes = prev_strikes
+          prev_active_until = prev_until
+        } else if now_ms - prev_until <= station_drivers::SPENT_STRIKE_DECAY_MS {
+          strikes = prev_strikes + 1
+        }
+      }
+      None => ()
+    }
+  }
+  let dur = station_drivers::spent_cooldown_ms(has_ok_quota, SUB_SPENT_COOLDOWN_MS, message, strikes)
+  let cand_until = now_ms + dur
+  let until_at = if prev_active_until > cand_until { prev_active_until } else { cand_until }
+  let eff_dur = if until_at > now_ms { until_at - now_ms } else { dur }
+  self.spent_at.set(account_key, now_ms)
+  self.spent_until.set(account_key, until_at)
+  self.spent_api.set(account_key, false)
+  self.spent_strikes.set(account_key, (strikes, until_at))
+  self.breaker.trip(account_key, now_ms, least=eff_dur + 1L)
+  self.persist_spent_row(account_key, now_ms, until_at, strikes, false, db_opt=Some(db))
+}
+
+fn FailoverState::reset_allowance(self : FailoverState, db : sql_db::Db, profile_id : String, account_key~ : String = "") -> Unit {
   let _ = self.spent_at.remove(profile_id)
+  let _ = self.spent_until.remove(profile_id)
   let _ = self.spent_api.remove(profile_id)
+  let _ = self.spent_strikes.remove(profile_id)
+  self.delete_spent_row(profile_id, db_opt=Some(db))
   if account_key != "" && account_key != profile_id {
     let _ = self.spent_at.remove(account_key)
+    let _ = self.spent_until.remove(account_key)
     let _ = self.spent_api.remove(account_key)
+    let _ = self.spent_strikes.remove(account_key)
+    self.delete_spent_row(account_key, db_opt=Some(db))
   }
   let _ = self.credit_strikes.remove(profile_id)
   for key in circuit_keys(profile_id, account_key) { self.breaker.close(key) }
@@ -163,20 +318,32 @@ fn FailoverState::is_spent_key(self : FailoverState, key : String, quota : Optio
     None => return false
   }
   let is_api = self.spent_api.get(key).unwrap_or(false)
+  let cooldown = self.spent_cooldown_of(key, is_api)
   if is_api {
-    if now_ms - at > CREDIT_COOLDOWN_MS {
+    if now_ms - at > cooldown {
       let _ = self.spent_at.remove(key)
+      let _ = self.spent_until.remove(key)
       let _ = self.spent_api.remove(key)
+      let _ = self.spent_strikes.remove(key)
+      self.delete_spent_row(key)
       return false
     }
     return true
   }
   // Subscription: cleared only by cooldown expiry or newer ok quota with real headroom
   // (100% window + positive overage credits does NOT clear spent, preventing flapping).
-  if station_drivers::spent_cleared_by_quota(at, quota, now_ms, SUB_SPENT_COOLDOWN_MS) {
+  if station_drivers::spent_cleared_by_quota(at, quota, now_ms, cooldown) {
     // (the provider says it has room: nothing to try. The cooldown over with no word of it: one turn tries it first)
-    if now_ms - at <= SUB_SPENT_COOLDOWN_MS { self.breaker.close(key) }
+    if now_ms - at <= cooldown {
+      self.breaker.close(key)
+      let _ = self.spent_strikes.remove(key)
+      self.delete_spent_row(key)
+    } else if now_ms - (at + cooldown) > station_drivers::SPENT_STRIKE_DECAY_MS {
+      let _ = self.spent_strikes.remove(key)
+      self.delete_spent_row(key)
+    }
     let _ = self.spent_at.remove(key)
+    let _ = self.spent_until.remove(key)
     let _ = self.spent_api.remove(key)
     return false
   }
@@ -193,7 +360,7 @@ fn FailoverState::is_spent(self : FailoverState, profile_id : String, quota : Op
 
 // Records a 402/credit failure strike on an API key profile.
 // Returns `Some(retry_seconds)` on strike 1 (15s) or strike 2 (30s); `None` on strike 3 (failover).
-fn FailoverState::record_credit_strike(self : FailoverState, profile_id : String, now_ms : Int64, account_key~ : String = "") -> Option[Int] {
+fn FailoverState::record_credit_strike(self : FailoverState, profile_id : String, now_ms : Int64, account_key~ : String = "", db~ : Option[sql_db::Db] = None) -> Option[Int] {
   match self.credit_strikes.get(profile_id) {
     None => {
       self.credit_strikes.set(profile_id, CreditStrike::{ count: 1, last_ms: now_ms })
@@ -211,7 +378,10 @@ fn FailoverState::record_credit_strike(self : FailoverState, profile_id : String
       } else {
         let _ = self.credit_strikes.remove(profile_id)
         let spent_key = if account_key != "" { account_key } else { profile_id }
-        self.mark_spent(spent_key, true, now_ms)
+        match db {
+          Some(d) => self.mark_spent_for_limit(d, spent_key, true, false, "", now_ms)
+          None => self.mark_spent(spent_key, true, now_ms)
+        }
         None
       }
     }

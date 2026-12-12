@@ -641,3 +641,98 @@ test "parity(borrowed-host-away): pre-turn failover never moves to a signed-in b
   store.close()
   let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
 }
+
+test "parity(profile-spent-persist): spent cooldowns persist across restart and back off monthly unsupported-quota limits" {
+  let dir = fo_temp("spent-persist")
+  let mut now = 1765440000000L
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"pi-1\",\"name\":\"acct-1\",\"runtime\":\"pi\",\"access\":{\"kind\":\"subscription\",\"plan\":\"google-ai-ultra\"},\"home\":\"homes/pi-1\",\"models\":[\"gemini-4-hydrogen\"]}," +
+  "{\"id\":\"pi-2\",\"name\":\"acct-2\",\"runtime\":\"pi\",\"access\":{\"kind\":\"subscription\",\"plan\":\"google-ai-ultra\"},\"home\":\"homes/pi-2\",\"models\":[\"gemini-4-hydrogen\"]}," +
+  "{\"id\":\"pi-3\",\"name\":\"acct-3\",\"runtime\":\"pi\",\"access\":{\"kind\":\"subscription\",\"plan\":\"google-ai-ultra\"},\"home\":\"homes/pi-3\",\"models\":[\"gemini-4-hydrogen\"]}" +
+  "]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write cfg")
+  let cfg_j = match base_codec::json_parse(cfg) { Ok(v) => v; Err(e) => panic(e) }
+  let ok_chk = "{\"state\":\"ok\",\"models\":[\"gemini-4-hydrogen\"],\"checkedAt\":" + now.to_string() + "}"
+  let unsup_q = "{\"state\":\"unsupported\",\"windows\":[],\"checkedAt\":" + now.to_string() + "}"
+  fo_set_status(db, "pi-1", ok_chk, unsup_q)
+  fo_set_status(db, "pi-2", ok_chk, unsup_q)
+  fo_set_status(db, "pi-3", ok_chk, unsup_q)
+  fo_seed_session(db, "s-ultra", "pi", "pi-1", 0, "NULL", "gemini-4-hydrogen")
+  let monthly = "429 You've reached your monthly Google AI Ultra allowance in third-party apps."
+
+  let owner1 = wt_test_owner(dir)
+  owner1.failover.load_spent(db, now)
+  match spend_profile_plan(None, db, owner1, "s-ultra", "pi-1", monthly, now) {
+    Switched(_, _, _, next_id) => debug_assert(next_id == "pi-2", "pi-1 -> pi-2, got " + next_id)
+    _ => panic("expected pi-1 -> pi-2")
+  }
+  // Concurrent hit on pi-1 inside active 6h cooldown must not inflate strikes.
+  now += 2000L
+  let _ = spend_profile_plan(None, db, owner1, "s-ultra", "pi-1", monthly, now)
+  let r1 = match db.first("SELECT strikes, spent_at, until_at FROM profile_spent WHERE account='pi-1' AND scope=''", []) {
+    Ok(Some(r)) => r
+    _ => panic("expected persisted profile_spent row for pi-1")
+  }
+  debug_assert(int_column(r1, "strikes") == 1L, "concurrent hit stays at 1 strike")
+  debug_assert(int_column(r1, "until_at") - int_column(r1, "spent_at") == station_drivers::MONTHLY_LIMIT_SPENT_BASE_MS, "monthly strike 1 is 6h")
+
+  // 1 hour later, pi-2 also hits monthly limit and switches to pi-3.
+  now += 3600000L
+  match spend_profile_plan(None, db, owner1, "s-ultra", "pi-2", monthly, now) {
+    Switched(_, _, _, next_id) => debug_assert(next_id == "pi-3", "pi-2 -> pi-3, got " + next_id)
+    _ => panic("expected pi-2 -> pi-3")
+  }
+
+  // Simulate station restart 30 minutes later: fresh TurnOwner loads profile_spent and picks pi-3 directly.
+  now += 30L * 60000L
+  let owner2 = wt_test_owner(dir)
+  owner2.failover.load_spent(db, now)
+  match select_profile_with_config(None, db, owner2, cfg_j, None, now, "pi", Some("gemini-4-hydrogen"), None, [], [], true) {
+    Ok(p) => debug_assert(p.id == "pi-3", "after restart, picks pi-3 directly, got " + p.id)
+    Err(e) => panic("expected pi-3 after restart: " + e)
+  }
+
+  // After pi-1's 6h cooldown expires (while pi-2 is still within its 6h window), pi-1 becomes probeable;
+  // re-hitting monthly 429 bumps to strike 2 (12h) and switches directly to pi-3.
+  now += 4L * 3600000L + 35L * 60000L
+  debug_assert(!candidate_health_at(db, "pi-1", Some(owner2), now).spent, "pi-1 probeable after 6h")
+  debug_assert(candidate_health_at(db, "pi-2", Some(owner2), now).spent, "pi-2 still cooling down")
+  let _ = db.run("UPDATE sessions SET profile='pi-1' WHERE key='s-ultra'", [])
+  match spend_profile_plan(None, db, owner2, "s-ultra", "pi-1", monthly, now) {
+    Switched(_, _, _, next_id) => debug_assert(next_id == "pi-3", "second hit switches pi-1 -> pi-3, got " + next_id)
+    _ => panic("expected pi-1 -> pi-3 on strike 2")
+  }
+  let r2 = match db.first("SELECT strikes, spent_at, until_at FROM profile_spent WHERE account='pi-1' AND scope=''", []) {
+    Ok(Some(r)) => r
+    _ => panic("expected persisted row on strike 2")
+  }
+  debug_assert(int_column(r2, "strikes") == 2L, "strike 2 recorded")
+  debug_assert(int_column(r2, "until_at") - int_column(r2, "spent_at") == 2L * station_drivers::MONTHLY_LIMIT_SPENT_BASE_MS, "strike 2 cools down 12h")
+
+  // In-flight turn started before spent_at does not clear active cooldown.
+  let spent2 = int_column(r2, "spent_at")
+  let until2 = int_column(r2, "until_at")
+  owner2.failover.note_turn_succeeded("pi-1", key="s-ultra", account_key="pi-1", now_ms=spent2 + 1000L, turn_started_at=spent2 - 5000L)
+  debug_assert(candidate_health_at(db, "pi-1", Some(owner2), spent2 + 1000L).spent, "pre-limit turn does not clear active spent")
+
+  // Post-cooldown succeeding turn clears strikes and deletes profile_spent row.
+  now = until2 + 1000L
+  debug_assert(!candidate_health_at(db, "pi-1", Some(owner2), now).spent, "probeable after 12h")
+  owner2.failover.note_turn_succeeded("pi-1", key="s-ultra", account_key="pi-1", now_ms=now, turn_started_at=now - 500L)
+  match db.first("SELECT 1 FROM profile_spent WHERE account='pi-1'", []) {
+    Ok(None) => ()
+    _ => panic("expected profile_spent row deleted after succeeding probe")
+  }
+
+  // reset_allowance clears persisted row for pi-2 as well.
+  owner2.failover.reset_allowance(db, "pi-2", account_key="pi-2")
+  match db.first("SELECT 1 FROM profile_spent WHERE account='pi-2'", []) {
+    Ok(None) => ()
+    _ => panic("expected profile_spent row deleted after reset_allowance")
+  }
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

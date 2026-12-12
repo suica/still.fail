@@ -279,6 +279,9 @@ pub fn core_schema_ddl() -> String {
   "CREATE TABLE IF NOT EXISTS cap_admitted (" +
   "  session TEXT PRIMARY KEY, profile TEXT NOT NULL, at INTEGER NOT NULL" +
   ") WITHOUT ROWID;" +
+  "CREATE TABLE IF NOT EXISTS profile_spent (" +
+  "  account TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', spent_at INTEGER NOT NULL, until_at INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 1, is_api INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, scope)" +
+  ") WITHOUT ROWID;" +
   "CREATE TABLE IF NOT EXISTS moved_in_sessions (" +
   "  session TEXT PRIMARY KEY" +
   ") WITHOUT ROWID;" +

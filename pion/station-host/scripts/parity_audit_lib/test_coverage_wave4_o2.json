@@ -27,6 +27,17 @@
       "notes": "Full parity verified including subset selection/rotation/non-leakage, configure subset/repick/pin/null, local connect.bind.profiles, cross-runtime spend & warm/cold pre-turn failover with switch notice + change payload, 60s->1h exponential rate-limit refill backoff & reset, and live two-station concurrent borrowed-account failover over loopback iroh."
     },
     {
+      "ts_file": "station/test/profile-spent-persist.test.ts",
+      "status": "ported_new",
+      "pion_tests": [
+        {"file": "pion/station-main/packages/station_drivers/src/station_drivers_test.pion", "test": "quota_has_headroom, quota_can_return_to_paid, and spent_cleared_by_quota guard near-exhausted 96-99% windows"},
+        {"file": "pion/station-host/host_sessions/src/failover_auth_parity_test.pion", "test": "parity(profile-spent-persist): spent cooldowns persist across restart and back off monthly unsupported-quota limits"}
+      ],
+      "bugs_fixed": [],
+      "missing_assertions": [],
+      "notes": "Persisted profile_spent cooldowns across restarts, concurrent-hit strike dedup, monthly unsupported-quota backoff (6h->12h->24h), pre-limit in-flight turn guard, and clearing on post-cooldown success and reset_allowance."
+    },
+    {
       "ts_file": "station/test/multi-workspace-agents.test.ts",
       "status": "ported_new",
       "pion_tests": [

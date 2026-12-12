@@ -303,7 +303,7 @@ fn FailoverState::circuits_delay(self : FailoverState, now_ms : Int64) -> Int64 
   let mut least = -1L
   let take = fn(left : Int64) -> Unit { if left > 0L && (least < 0L || left < least) { least = left } }
   for key in self.breaker.circuits.keys() { take(self.breaker.held_ms(key, now_ms)) }
-  for key in self.spent_at.keys() { take(breaker_left(now_ms, self.spent_at[key], SUB_SPENT_COOLDOWN_MS + 1L)) }
+  for key in self.spent_at.keys() { take(breaker_left(now_ms, self.spent_at[key], self.spent_cooldown_of(key, self.spent_api.get(key).unwrap_or(false)) + 1L)) }
   least
 }
 
