@@ -4976,16 +4976,51 @@ pub fn history_attention_node(parent : view::View, a : () -> Option[codec::Json]
     let n = fn() { collections::arr_get(notes(), k) }
     let q = fn() { settings::field(n(), "quota") }
     let is_quota = fn() { q() is Some(codec::Json::Object(_)) }
+    let is_secondary_text = fn() {
+      if is_quota() {
+        return false
+      }
+      let all = notes()
+      let mut primary = -1
+      for idx, item in all {
+        if !(settings::field(Some(item), "quota") is Some(codec::Json::Object(_))) {
+          if primary < 0 {
+            primary = idx
+          }
+          if settings::text(Some(item), "kind") == "account" {
+            primary = idx
+            break
+          }
+        }
+      }
+      primary >= 0 && k != primary
+    }
     if cut {
       c.row(.Is(true), loc="src/sfpages/history_steps_node.mbt:5561:7-5561:22@stillfail") |> ignore
     }
     c
     .shrink(.By(fn() { if is_quota() { 0.0 } else { 1.0 } }), loc="src/sfpages/history_steps_node.mbt:5563:5-5564:61@stillfail")
-    .min_width(.By(fn() { if is_quota() { Option::None } else { Some(0.0) } }), loc="src/sfpages/history_steps_node.mbt:5563:5-5565:71@stillfail")
+    .min_width(.By(fn() {
+      if is_quota() {
+        Option::None
+      } else if quota_drop > 0 && is_secondary_text() {
+        Some(24.0)
+      } else {
+        Some(0.0)
+      }
+    }), loc="src/sfpages/history_steps_node.mbt:5563:5-5565:71@stillfail")
     |> ignore
     if quota_drop > 0 {
       c
-      .drops(.By(fn() { if is_quota() { quota_drop } else { 0 } }), loc="src/sfpages/history_steps_node.pion@stillfail")
+      .drops(.By(fn() {
+        if is_quota() {
+          quota_drop
+        } else if is_secondary_text() {
+          quota_drop + 1
+        } else {
+          0
+        }
+      }), loc="src/sfpages/history_steps_node.pion@stillfail")
       .fit_keeps(.By(fn() { if is_quota() { Option::None } else { Some(24.0) } }), loc="src/sfpages/history_steps_node.pion@stillfail")
       |> ignore
     }
