@@ -1,5 +1,6 @@
 import "glass"
 import "motion"
+import "signals"
 import "ui"
 import "view"
 
@@ -269,6 +270,67 @@ test "comma look: touch wide screen (iPad / Duo) uses drill-down submenu instead
   // (touch: the row's own press opens its next level, as the pages' drill-down does; nothing cascades beside it)
   comma_look_must(chosen.length() == 1 && chosen[0] == "parent-click", "tapping 分享 runs its own press on touch wide screen")
   comma_look_must(t.find("复制链接") is Option::None, "no submenu cascades beside the menu on touch wide screen")
+  set_comma_look(false)
+  ui::set_glass_solid(Option::None)
+  presenters_reset()
+}
+
+test "comma look: cascading submenu draws item marks and updates row 0 reactively after loading" {
+  presenters_reset()
+  ui::set_glass_solid(Some(true))
+  let loaded = signals::signal(false)
+  let sub_items = fn() -> Array[Option[MenuItem]] {
+    if !loaded.get() {
+      return [Some(menu_item_of("加载中…", fn() { }, disabled=true))]
+    }
+    [
+      Some(menu_item_of("Willow · 空闲 420 GB", fn() { }, mark=.OfStation("", "", true, fn() { theme().p.text }))),
+      Some(menu_item_of("Cedar · 空闲 2.1 TB", fn() { }, mark=.OfStation("", "", false, fn() { theme().p.text }))),
+      Some(menu_item_of("Maple · 空闲 120 GB", fn() { }, mark=.OfStation("🍁", "", false, fn() { theme().p.text }))),
+    ]
+  }
+  let items = [Some(menu_item_of("迁移到另一台 station", fn() { }, icon="move", submenu=sub_items))]
+  let t = ui::Tester::new(fn(_c) { }, w=1000.0, h=700.0, dark=false, platform=0, tree=fn(root) {
+    set_comma_look(true)
+    root.padding(.Is((40.0, 40.0, 40.0, 40.0)), loc="src/comma_look_test.pion@ui") |> ignore
+    button_node(root, fn() { "更多" }, fn() { menu(items, from=at_point(120.0, 80.0)) }, loc="src/comma_look_test.pion@ui") |> ignore
+    presented_nodes(root)
+  }, loc="src/comma_look_test.pion@ui")
+  t.draw()
+  t.tap_text("更多")
+  t.run_for(200.0)
+  let move_p = match t.find("迁移到另一台 station") {
+    Some(p) => p
+    Option::None => panic("comma look: root item missing")
+  }
+  t.move_to(move_p.0, move_p.1)
+  t.run_for(submenu_open_ms + 40.0)
+  comma_look_must(t.find("加载中…") is Some(_), "loading placeholder shown")
+  loaded.set(true)
+  t.run_for(200.0)
+  let check_mark = fn(label : String, expected : String) {
+    let row = match t.query(view::Role::MenuItem, label=label) {
+      Some(r) => r
+      Option::None => panic("comma look: missing submenu row " + label)
+    }
+    let (rx, ry, rw, rh) = row.rect
+    let tree = match ui::view_tree() {
+      Some(tr) => tr
+      Option::None => panic("comma look: missing view tree")
+    }
+    let mut found = ""
+    for d in tree.drawn() {
+      let name = tree.drawn_name(d.id)
+      if (name.starts_with("/icon/") || name.starts_with("sf/pic/glyph/")) && d.x >= rx && d.y >= ry && d.x + d.w <= rx + rw && d.y + d.h <= ry + rh {
+        found = name
+        break
+      }
+    }
+    comma_look_must(found == expected, "row " + label + " expected mark " + expected + ", got " + found)
+  }
+  check_mark("Willow · 空闲 420 GB", "/icon/monitor/")
+  check_mark("Cedar · 空闲 2.1 TB", "/icon/server/")
+  comma_look_must(t.find("🍁") is Some(_), "emoji mark drawn in cascading submenu")
   set_comma_look(false)
   ui::set_glass_solid(Option::None)
   presenters_reset()
