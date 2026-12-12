@@ -106,22 +106,28 @@ test "大屏: the side NewChat sent makes a chat as NewChat does, the panel then
 }
 
 ///|
-test "/btw opens the side NewChat with the mark and its question, nothing sent" {
+test "/btw with question opens the side panel and sends it into a new side chat" {
   let calls : Array[Made] = []
   let (t, src) = btw_app_tester(calls, 1280.0, 800.0, 0)
   desk_field_tap(t)
   t.type_text("/btw 截图放在哪个目录？")
   t.draw()
-  tap_send(t)
+  t.key(ui::key_code_enter)
+  t.run_for(ui::move_most_ms)
   t.run_for(ui::move_most_ms)
   if !(sfbase::app.nav.top() is .Chat(_)) { panic("left the chat") }
-  if !(side_tabs_now(src) == ([sfpages::side_new_tab()], sfpages::side_new_tab())) { panic("the side NewChat's tab is not open") }
-  if !(sfbase::writing(src, sfpages::side_draft_key(side_parent())).field.text() == "@整理发布清单 截图放在哪个目录？") { panic("the side NewChat's draft not filled") }
-  if !(named(calls, "chat.send").length() == 0 && named(calls, "newChat.create").length() == 0) { panic("sent something") }
+  let made = named(calls, "newChat.create")
+  if !(made.length() == 1) { panic("newChat.create called \{made.length()} times") }
+  let key = settings::text(Some(made[0].params), "key")
+  let station = settings::text(Some(made[0].params), "station")
+  let sent = collections::arr_filter(named(calls, "chat.send"), fn(m) { m.params.stringify().contains(key) })
+  if !(sent.length() == 1) { panic("its message sent \{sent.length()} times into \{key}") }
+  let tab = sfpages::side_tab_of(sfbase::ChatRef::{ station, session: key, title: "", station_name: "" })
+  if !(side_tabs_now(src) == ([tab], tab)) { panic("the panel is not the chat made: " + side_tabs_now(src).0.join(",")) }
 }
 
 ///|
-test "小屏: the side NewChat opens in a sheet over the chat" {
+test "小屏: /btw with question opens in a sheet over the chat and sends" {
   let calls : Array[Made] = []
   let (t, src) = btw_app_tester(calls, 390.0, 844.0, 2)
   desk_field_tap(t)
@@ -129,10 +135,15 @@ test "小屏: the side NewChat opens in a sheet over the chat" {
   t.draw()
   tap_send(t)
   t.run_for(ui::move_most_ms)
+  t.run_for(ui::move_most_ms)
   if !(sfbase::app.nav.top() is .Chat(_)) { panic("left the chat") }
   if !(t.find("侧边对话") is Some(_)) { panic("no side chat's sheet") }
   if !(side_tabs_now(src).0.is_empty()) { panic("a side panel's tab opened on a phone") }
-  if !(sfbase::writing(src, sfpages::side_draft_key(side_parent())).field.text() == "@整理发布清单 截图放在哪个目录？") { panic("the side NewChat's draft not filled") }
+  let made = named(calls, "newChat.create")
+  if !(made.length() == 1) { panic("newChat.create called \{made.length()} times") }
+  let key = settings::text(Some(made[0].params), "key")
+  let sent = collections::arr_filter(named(calls, "chat.send"), fn(m) { m.params.stringify().contains(key) })
+  if !(sent.length() == 1) { panic("its message sent \{sent.length()} times into \{key}") }
 }
 
 ///|
